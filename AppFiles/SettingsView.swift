@@ -8,12 +8,20 @@ struct SettingsView: View {
     @State private var statusText: String?
     @State private var statusOK = false
     @State private var stats: Stats?
+    @State private var cacheBytes: Int64 = 0
     @State private var toastText: String?
     @State private var errorMessage: String?
+    @State private var confirmLogout = false
 
     private var canSubmit: Bool {
         !server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var appVersion: String {
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
+        return "\(short) (\(build))"
     }
 
     var body: some View {
@@ -59,18 +67,45 @@ struct SettingsView: View {
                     }
                 }
 
+                Section("数据") {
+                    LabeledContent("本地缓存", value: Fmt.size(cacheBytes))
+                    Button("清除本地缓存") {
+                        LocalCache.clearAll()
+                        cacheBytes = LocalCache.cacheSizeBytes()
+                        withAnimation { toastText = "缓存已清除" }
+                    }
+                    Button("退出并清除配置", role: .destructive) {
+                        confirmLogout = true
+                    }
+                }
+
                 Section("关于") {
-                    LabeledContent("版本", value: "1.0 (1)")
+                    LabeledContent("版本", value: appVersion)
                 }
             }
             .navigationTitle("设置")
+            .refreshable {
+                await test(server: state.server, token: state.token)
+                await loadStats()
+                cacheBytes = LocalCache.cacheSizeBytes()
+            }
             .onAppear {
                 if server.isEmpty { server = state.server }
                 if token.isEmpty { token = state.token }
+                if stats == nil {
+                    stats = LocalCache.load(Stats.self, key: "stats", scope: state.cacheScope)
+                }
+                cacheBytes = LocalCache.cacheSizeBytes()
             }
             .task {
                 await test(server: state.server, token: state.token)
                 await loadStats()
+            }
+            .confirmationDialog("退出并清除配置？", isPresented: $confirmLogout, titleVisibility: .visible) {
+                Button("退出", role: .destructive) { state.logout() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将清除钥匙串中的服务器地址、管理员令牌与本地缓存，并返回初始设置页。")
             }
             .alert("出错了", isPresented: Binding(get: { errorMessage != nil },
                                                  set: { if !$0 { errorMessage = nil } })) {
@@ -91,8 +126,10 @@ struct SettingsView: View {
             statusOK = ok
             statusText = ok ? "已连接 \(server)" : "服务器返回异常"
         } catch {
-            statusOK = false
-            statusText = errorText(error)
+            if !isCancelledError(error) {
+                statusOK = false
+                statusText = errorText(error)
+            }
         }
     }
 
@@ -112,16 +149,18 @@ struct SettingsView: View {
             withAnimation { toastText = "已保存" }
             await loadStats()
         } catch {
-            errorMessage = errorText(error)
+            if !isCancelledError(error) { errorMessage = errorText(error) }
         }
     }
 
     @MainActor
     private func loadStats() async {
         do {
-            stats = try await state.client.stats()
+            let s = try await state.client.stats()
+            stats = s
+            LocalCache.save(s, key: "stats", scope: state.cacheScope)
         } catch {
-            // Keep old values; connection row already shows problems.
+            // Keep cached values; connection row already shows issues.
         }
     }
 }

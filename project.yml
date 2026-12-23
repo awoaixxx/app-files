@@ -12,8 +12,8 @@ targets:
       path: AppFiles/Info.plist
       properties:
         CFBundleDisplayName: 文件分发
-        CFBundleVersion: "13"
-        CFBundleShortVersionString: "1.10"
+        CFBundleVersion: "14"
+        CFBundleShortVersionString: "1.11"
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UILaunchStoryboardName: LaunchScreen
     settings:
@@ -22,5 +22,5 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "1.10"
-        CURRENT_PROJECT_VERSION: "13"
+        MARKETING_VERSION: "1.11"
+        CURRENT_PROJECT_VERSION: "14"

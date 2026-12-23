@@ -28,17 +28,38 @@ final class APIClient {
         return baseURL + "/" + pathOrURL
     }
 
+    private func isSameOrigin(as url: URL) -> Bool {
+        guard let base = URL(string: baseURL),
+              let baseScheme = base.scheme?.lowercased(),
+              let baseHost = base.host?.lowercased(),
+              let urlScheme = url.scheme?.lowercased(),
+              let urlHost = url.host?.lowercased() else {
+            return false
+        }
+        let basePort = base.port ?? (baseScheme == "https" ? 443 : 80)
+        let urlPort = url.port ?? (urlScheme == "https" ? 443 : 80)
+        return baseScheme == urlScheme && baseHost == urlHost && basePort == urlPort
+    }
+
+    private func encodeSegment(_ raw: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
     // MARK: - Core request
 
     func requestData(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> Data {
         guard let url = URL(string: absolute(path)) else {
             throw APIError(message: "服务器地址无效")
         }
-        var req = URLRequest(url: url)
+        var req = URLRequest(url: url, timeoutInterval: 20)
         req.httpMethod = method
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if isSameOrigin(as: url) {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("AppFiles/1.10 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("AppFiles/1.11 (iOS)", forHTTPHeaderField: "User-Agent")
         if let body {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -53,7 +74,8 @@ final class APIClient {
         do {
             return try JSONDecoder().decode(T.self, from: data)
         } catch {
-            throw APIError(message: "响应解析失败：\(String(data: data, encoding: .utf8) ?? "")")
+            let preview = (String(data: data, encoding: .utf8) ?? "").prefix(200)
+            throw APIError(message: "响应解析失败：\(preview)")
         }
     }
 
@@ -93,32 +115,31 @@ final class APIClient {
     }
 
     func deleteFile(id: String) async throws {
-        _ = try await requestData("/api/v1/files/\(id)", method: "DELETE")
+        _ = try await requestData("/api/v1/files/\(encodeSegment(id))", method: "DELETE")
     }
 
     func patchFile(id: String, fields: [String: Any]) async throws {
-        _ = try await requestData("/api/v1/files/\(id)", method: "PATCH", body: fields)
+        _ = try await requestData("/api/v1/files/\(encodeSegment(id))", method: "PATCH", body: fields)
     }
 
     func resetLink(id: String) async throws -> String {
-        let r: ResetLinkResponse = try await request("/api/v1/files/\(id)/reset-link", method: "POST", body: [:])
+        let r: ResetLinkResponse = try await request("/api/v1/files/\(encodeSegment(id))/reset-link", method: "POST", body: [:])
         return absolute(r.publicURL)
     }
 
     func oneTimeLink(id: String) async throws -> String {
-        let r: OneTimeResponse = try await request("/api/v1/files/\(id)/one-time", method: "POST", body: [:])
+        let r: OneTimeResponse = try await request("/api/v1/files/\(encodeSegment(id))/one-time", method: "POST", body: [:])
         return absolute(r.url)
     }
 
     func installLink(id: String) async throws -> InstallLinkResponse {
-        try await request("/api/v1/files/\(id)/install-link", method: "POST", body: [:])
+        try await request("/api/v1/files/\(encodeSegment(id))/install-link", method: "POST", body: [:])
     }
 
     func logs(fileID: String? = nil, type: String = "all", limit: Int = 100) async throws -> [LogEntry] {
-        var path = "/api/v1/logs?limit=\(limit)&type=\(type)"
+        var path = "/api/v1/logs?limit=\(limit)&type=\(encodeSegment(type))"
         if let fileID, !fileID.isEmpty {
-            let enc = fileID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? fileID
-            path += "&file_id=\(enc)"
+            path += "&file_id=\(encodeSegment(fileID))"
         }
         let r: LogsResponse = try await request(path)
         return r.logs
@@ -196,7 +217,7 @@ final class APIClient {
         }
         var req = URLRequest(url: uploadURL)
         req.httpMethod = initResp.method.isEmpty ? "PUT" : initResp.method
-        req.setValue("AppFiles/1.10 (iOS)", forHTTPHeaderField: "User-Agent")
+        req.setValue("AppFiles/1.11 (iOS)", forHTTPHeaderField: "User-Agent")
         for (k, v) in initResp.headers {
             req.setValue(v, forHTTPHeaderField: k)
         }
@@ -224,7 +245,7 @@ final class APIClient {
 
         if initResp.mode == "presigned" {
             do {
-                _ = try await requestData("/api/v1/files/\(initResp.fileID)/complete", method: "POST", body: [:])
+                _ = try await requestData("/api/v1/files/\(encodeSegment(initResp.fileID))/complete", method: "POST", body: [:])
             } catch {
                 throw APIError(message: "文件已直传 R2，但完成确认失败：\(errorText(error))。请刷新文件列表确认，不要重复上传。")
             }

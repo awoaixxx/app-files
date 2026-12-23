@@ -9,11 +9,11 @@ struct FileDetailView: View {
     @State private var filenameText: String
     @State private var remark: String
     @State private var perIPText: String
-    @State private var downloadDisabled: Bool
     @State private var publicURL: String
     @State private var oneTimeURL: String?
     @State private var installInfo: InstallLinkResponse?
     @State private var logs: [LogEntry] = []
+    @State private var logsLoading = false
     @State private var blacklistIPs: Set<String> = []
     @State private var whitelistIPs: Set<String> = []
     @State private var busy = false
@@ -28,12 +28,54 @@ struct FileDetailView: View {
         _filenameText = State(initialValue: file.filename)
         _remark = State(initialValue: file.remark)
         _perIPText = State(initialValue: String(file.perIPLimit))
-        _downloadDisabled = State(initialValue: file.downloadDisabled)
         _publicURL = State(initialValue: file.publicURL)
+    }
+
+    private var perIPUnchanged: Bool {
+        Int64(perIPText.trimmingCharacters(in: .whitespaces)) == file.perIPLimit
+    }
+
+    private var resolvedPublicURL: String {
+        state.client.absolute(publicURL)
     }
 
     var body: some View {
         Form {
+            Section {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.14))
+                            .frame(width: 48, height: 48)
+                        Image(systemName: Fmt.fileSymbol(for: file.filename))
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(file.displayTitle)
+                            .font(.headline)
+                            .lineLimit(2)
+                        HStack(spacing: 8) {
+                            Text(Fmt.size(file.size))
+                            Text("下载 \(file.downloadCount)")
+                            if file.downloadDisabled {
+                                Text("已关闭").foregroundStyle(.orange)
+                            }
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    }
+                }
+                .padding(.vertical, 2)
+                if !file.createdAt.isEmpty {
+                    LabeledContent("上传时间", value: Fmt.date(file.createdAt))
+                }
+                if !file.contentType.isEmpty {
+                    LabeledContent("类型", value: file.contentType)
+                }
+            }
+
             Section("文件名") {
                 TextField("文件名", text: $filenameText)
                     .autocorrectionDisabled()
@@ -47,35 +89,29 @@ struct FileDetailView: View {
                           || filenameText.trimmingCharacters(in: .whitespaces).isEmpty)
             }
 
-            Section("信息") {
-                LabeledContent("大小", value: Fmt.size(file.size))
-                LabeledContent("下载量", value: "\(file.downloadCount)")
-                if !file.createdAt.isEmpty {
-                    LabeledContent("上传时间", value: Fmt.date(file.createdAt))
-                }
-                if !file.contentType.isEmpty {
-                    LabeledContent("类型", value: file.contentType)
-                }
-            }
-
             Section("备注") {
                 TextField("备注（列表里显示）", text: $remark)
                 Button("保存备注") {
                     Task { await saveRemark() }
                 }
-                .disabled(busy || remark == file.remark)
+                .disabled(busy || remark.trimmingCharacters(in: .whitespaces) == file.remark)
             }
 
             Section("公开链接") {
-                Text(state.client.absolute(publicURL))
+                Text(resolvedPublicURL)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                 Button {
-                    copyToPasteboard(state.client.absolute(publicURL))
+                    copyToPasteboard(resolvedPublicURL)
                     withAnimation { toastText = "链接已复制" }
                 } label: {
                     Label("复制公开链接", systemImage: "doc.on.doc")
+                }
+                if let url = URL(string: resolvedPublicURL) {
+                    Link(destination: url) {
+                        Label("在浏览器打开", systemImage: "safari")
+                    }
                 }
                 Button(role: .destructive) {
                     confirmReset = true
@@ -87,10 +123,20 @@ struct FileDetailView: View {
 
             Section("一次性链接") {
                 if let oneTimeURL {
-                    Text(oneTimeURL)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
+                    HStack(spacing: 8) {
+                        Text(oneTimeURL)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button {
+                            copyToPasteboard(oneTimeURL)
+                            withAnimation { toastText = "已复制" }
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                        }
+                        .buttonStyle(.borderless)
+                    }
                 }
                 Button {
                     Task { await makeOneTime() }
@@ -101,12 +147,26 @@ struct FileDetailView: View {
                 .disabled(busy)
             }
 
-            if file.filename.lowercased().hasSuffix(".ipa") {
+            if file.isIPA {
                 Section("安装链接") {
                     if let installInfo {
                         LabeledContent("应用", value: installInfo.title)
                         LabeledContent("版本", value: installInfo.version)
                         LabeledContent("包名", value: installInfo.bundleID)
+                        HStack(spacing: 8) {
+                            Text(installInfo.installURL)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                            Spacer()
+                            Button {
+                                copyToPasteboard(installInfo.installURL)
+                                withAnimation { toastText = "安装链接已复制" }
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                        }
                     }
                     Button {
                         Task { await makeInstallLink() }
@@ -137,15 +197,21 @@ struct FileDetailView: View {
                 Button("保存上限") {
                     Task { await savePerIP() }
                 }
+                .disabled(busy || perIPUnchanged)
+                Toggle("关闭该文件下载", isOn: Binding(
+                    get: { file.downloadDisabled },
+                    set: { newValue in Task { await saveDisabled(newValue) } }
+                ))
                 .disabled(busy)
-                Toggle("关闭该文件下载", isOn: $downloadDisabled)
-                    .onChange(of: downloadDisabled) { _, newValue in
-                        Task { await saveDisabled(newValue) }
-                    }
             }
 
-            Section("下载日志") {
-                if logs.isEmpty {
+            Section {
+                if logsLoading && logs.isEmpty {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text("加载日志…").foregroundStyle(.secondary)
+                    }
+                } else if logs.isEmpty {
                     Text("暂无记录").foregroundStyle(.secondary)
                 } else {
                     ForEach(logs) { log in
@@ -154,8 +220,20 @@ struct FileDetailView: View {
                                whitelisted: whitelistIPs.contains(log.ip)) { list in
                             Task { await toggleRule(list: list, ip: log.ip) }
                         }
+                        .contextMenu {
+                            if !log.ip.isEmpty {
+                                Button {
+                                    copyToPasteboard(log.ip)
+                                    withAnimation { toastText = "IP 已复制" }
+                                } label: {
+                                    Label("复制 IP", systemImage: "doc.on.doc")
+                                }
+                            }
+                        }
                     }
                 }
+            } header: {
+                Text("下载日志（\(logs.count)）")
             }
 
             Section {
@@ -169,6 +247,13 @@ struct FileDetailView: View {
         }
         .navigationTitle(file.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if busy {
+                ToolbarItem(placement: .topBarTrailing) {
+                    ProgressView().controlSize(.small)
+                }
+            }
+        }
         .task { await loadLogs() }
         .refreshable { await loadLogs() }
         .confirmationDialog("重置公开链接？", isPresented: $confirmReset, titleVisibility: .visible) {
@@ -194,13 +279,17 @@ struct FileDetailView: View {
 
     @MainActor
     private func loadLogs() async {
+        logsLoading = true
+        defer { logsLoading = false }
         do {
-            logs = try await state.client.logs(fileID: file.id, limit: 50)
-            let rules = try await state.client.rules()
+            async let logsTask = state.client.logs(fileID: file.id, limit: 50)
+            async let rulesTask = state.client.rules()
+            logs = try await logsTask
+            let rules = try await rulesTask
             blacklistIPs = Set(rules.blacklist.map(\.ip))
             whitelistIPs = Set(rules.whitelist.map(\.ip))
         } catch {
-            // Non-fatal: keep the detail page usable.
+            // Non-fatal: keep detail page usable.
         }
     }
 
@@ -213,7 +302,7 @@ struct FileDetailView: View {
             withAnimation { toastText = toast }
             onChanged()
         } catch {
-            errorMessage = errorText(error)
+            if !isCancelledError(error) { errorMessage = errorText(error) }
         }
     }
 
@@ -253,13 +342,15 @@ struct FileDetailView: View {
     @MainActor
     private func saveDisabled(_ value: Bool) async {
         guard value != file.downloadDisabled else { return }
+        busy = true
+        defer { busy = false }
         do {
             try await state.client.patchFile(id: file.id, fields: ["download_disabled": value])
             file.downloadDisabled = value
+            withAnimation { toastText = value ? "已关闭该文件下载" : "已开启该文件下载" }
             onChanged()
         } catch {
-            downloadDisabled = file.downloadDisabled
-            errorMessage = errorText(error)
+            if !isCancelledError(error) { errorMessage = errorText(error) }
         }
     }
 
@@ -318,7 +409,7 @@ struct FileDetailView: View {
             onChanged()
             dismiss()
         } catch {
-            errorMessage = errorText(error)
+            if !isCancelledError(error) { errorMessage = errorText(error) }
         }
     }
 }
@@ -382,14 +473,14 @@ struct LogRow: View {
             }
             Spacer()
             if let onToggleRule, !log.ip.isEmpty, log.eventType != "upload" {
-                VStack(spacing: 10) {
+                HStack(spacing: 4) {
                     Button {
                         onToggleRule("black")
                     } label: {
                         Image(systemName: blacklisted ? "nosign" : "hand.raised.circle")
                             .font(.title3)
                             .foregroundStyle(blacklisted ? .red : .secondary)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
@@ -400,7 +491,7 @@ struct LogRow: View {
                         Image(systemName: whitelisted ? "checkmark.circle.fill" : "plus.circle")
                             .font(.title3)
                             .foregroundStyle(whitelisted ? .green : .secondary)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)

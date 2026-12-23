@@ -23,7 +23,7 @@ extension KeyedDecodingContainer {
     }
 }
 
-struct FileItem: Identifiable, Decodable {
+struct FileItem: Identifiable, Codable, Equatable {
     var id: String
     var filename: String
     var remark: String
@@ -60,6 +60,8 @@ struct FileItem: Identifiable, Decodable {
     }
 
     var displayTitle: String { remark.isEmpty ? filename : remark }
+    var isIPA: Bool { filename.lowercased().hasSuffix(".ipa") }
+    var fileExtension: String { (filename as NSString).pathExtension.lowercased() }
 }
 
 struct FilesResponse: Decodable { var files: [FileItem] }
@@ -133,7 +135,7 @@ struct InstallLinkResponse: Decodable {
     }
 }
 
-struct LogEntry: Identifiable, Decodable {
+struct LogEntry: Identifiable, Codable {
     var id: String
     var fileID: String
     var filename: String
@@ -193,15 +195,19 @@ extension LogEntry {
 
 struct LogsResponse: Decodable { var logs: [LogEntry] }
 
-struct DailyStat: Decodable, Identifiable {
+struct DailyStat: Codable, Identifiable {
     var day: String
     var downloads: Int64
     var id: String { day }
+
+    enum CodingKeys: String, CodingKey {
+        case day, downloads
+    }
 }
 
 struct DailyStatsResponse: Decodable { var days: [DailyStat] }
 
-struct ServerSettings: Decodable {
+struct ServerSettings: Codable {
     var downloadsDisabled: Bool
     var whitelistOnly: Bool
     var siteClosed: Bool
@@ -226,7 +232,7 @@ struct ServerSettings: Decodable {
     }
 }
 
-struct RuleEntry: Identifiable, Decodable {
+struct RuleEntry: Identifiable, Codable {
     var ip: String
     var remark: String
     var createdAt: String
@@ -245,12 +251,12 @@ struct RuleEntry: Identifiable, Decodable {
     }
 }
 
-struct RulesResponse: Decodable {
+struct RulesResponse: Codable {
     var blacklist: [RuleEntry]
     var whitelist: [RuleEntry]
 }
 
-struct Stats: Decodable {
+struct Stats: Codable {
     var totalDownloads: Int64
     var totalBlocked: Int64
     var storageBytes: Int64
@@ -281,40 +287,146 @@ struct PingResponse: Decodable {
     }
 }
 
+// MARK: - Lightweight disk cache for instant launch
+
+enum LocalCache {
+    private static let folderName = "appfiles-cache"
+
+    private static var rootURL: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent(folderName, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static func fileURL(key: String, scope: String) -> URL {
+        let safeScope = scope.replacingOccurrences(of: #"[^a-zA-Z0-9_-]"#, with: "_", options: .regularExpression)
+        let safeKey = key.replacingOccurrences(of: #"[^a-zA-Z0-9_-]"#, with: "_", options: .regularExpression)
+        let prefix = safeScope.isEmpty ? "default" : String(safeScope.prefix(48))
+        return rootURL.appendingPathComponent("\(prefix)__\(safeKey).json")
+    }
+
+    static func save<T: Encodable>(_ value: T, key: String, scope: String) {
+        guard let data = try? JSONEncoder().encode(value) else { return }
+        let url = fileURL(key: key, scope: scope)
+        try? data.write(to: url, options: [.atomic])
+    }
+
+    static func load<T: Decodable>(_ type: T.Type, key: String, scope: String) -> T? {
+        let url = fileURL(key: key, scope: scope)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(type, from: data)
+    }
+
+    static func clearAll() {
+        try? FileManager.default.removeItem(at: rootURL)
+    }
+
+    static func cacheSizeBytes() -> Int64 {
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: rootURL,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for item in items {
+            if let size = (try? item.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+                total += Int64(size)
+            }
+        }
+        return total
+    }
+}
+
 // MARK: - Formatting
 
 enum Fmt {
-    static func size(_ bytes: Int64) -> String {
+    private static let byteFormatter: ByteCountFormatter = {
         let f = ByteCountFormatter()
         f.countStyle = .file
-        return f.string(fromByteCount: bytes)
-    }
+        return f
+    }()
 
-    static func date(_ raw: String) -> String {
-        if raw.isEmpty { return "" }
-        // Unix timestamp (seconds or milliseconds)
-        if let n = Double(raw), n > 1_000_000_000 {
-            let secs = n > 10_000_000_000 ? n / 1000 : n
-            return format(Date(timeIntervalSince1970: secs))
-        }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = iso.date(from: raw) { return format(d) }
-        iso.formatOptions = [.withInternetDateTime]
-        if let d = iso.date(from: raw) { return format(d) }
-        // "yyyy-MM-dd HH:mm:ss" treated as UTC (D1 CURRENT_TIMESTAMP)
+    private static let isoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoPlain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static let utcSQLFormatter: DateFormatter = {
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
         df.timeZone = TimeZone(secondsFromGMT: 0)
         df.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        if let d = df.date(from: raw) { return format(d) }
-        return raw.replacingOccurrences(of: "T", with: " ").replacingOccurrences(of: "Z", with: "")
-    }
+        return df
+    }()
 
-    private static func format(_ d: Date) -> String {
+    private static let displayFormatter: DateFormatter = {
         let df = DateFormatter()
         df.locale = Locale(identifier: "zh_CN")
         df.dateFormat = "MM-dd HH:mm"
-        return df.string(from: d)
+        return df
+    }()
+
+    static func size(_ bytes: Int64) -> String {
+        byteFormatter.string(fromByteCount: bytes)
+    }
+
+    static func parseDate(_ raw: String) -> Date? {
+        guard !raw.isEmpty else { return nil }
+        if let n = Double(raw), n > 1_000_000_000 {
+            let secs = n > 10_000_000_000 ? n / 1000 : n
+            return Date(timeIntervalSince1970: secs)
+        }
+        if let d = isoFrac.date(from: raw) { return d }
+        if let d = isoPlain.date(from: raw) { return d }
+        if let d = utcSQLFormatter.date(from: raw) { return d }
+        return nil
+    }
+
+    static func date(_ raw: String) -> String {
+        if raw.isEmpty { return "" }
+        if let d = parseDate(raw) { return displayFormatter.string(from: d) }
+        return raw.replacingOccurrences(of: "T", with: " ").replacingOccurrences(of: "Z", with: "")
+    }
+
+    static func fileSymbol(for filename: String) -> String {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        switch ext {
+        case "ipa": return "app.badge.fill"
+        case "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz": return "doc.zipper"
+        case "pdf": return "doc.richtext.fill"
+        case "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "svg": return "photo.fill"
+        case "mp4", "mov", "mkv", "avi", "webm", "m4v": return "film.fill"
+        case "mp3", "m4a", "wav", "flac", "aac", "ogg": return "waveform"
+        case "txt", "md", "json", "xml", "yaml", "yml", "csv", "log", "conf", "list": return "doc.text.fill"
+        case "deb", "dmg", "pkg", "apk", "exe", "msi": return "shippingbox.fill"
+        default: return "doc.fill"
+        }
+    }
+
+    static func isValidIPOrCIDR(_ input: String) -> Bool {
+        let s = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return false }
+        let parts = s.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return false }
+        let ip = String(parts[0])
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        let isV4 = ip.withCString { inet_pton(AF_INET, $0, &v4) == 1 }
+        let isV6 = ip.withCString { inet_pton(AF_INET6, $0, &v6) == 1 }
+        guard isV4 || isV6 else { return false }
+        if parts.count == 2 {
+            guard let prefix = Int(parts[1]) else { return false }
+            let maxPrefix = isV4 ? 32 : 128
+            return (0...maxPrefix).contains(prefix)
+        }
+        return true
     }
 }

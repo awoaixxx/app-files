@@ -17,12 +17,29 @@ final class AppState: ObservableObject {
 
     var client: APIClient { APIClient(server: server, token: token) }
 
+    var cacheScope: String {
+        URL(string: client.baseURL)?.host?.lowercased() ?? server
+    }
+
     func save(server: String, token: String) {
-        self.server = server.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newServer = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hostChanged = URL(string: APIClient(server: newServer, token: "").baseURL)?.host?.lowercased() != cacheScope
+        self.server = newServer
+        self.token = newToken
         Keychain.set(self.server, for: "server")
         Keychain.set(self.token, for: "token")
+        if hostChanged { LocalCache.clearAll() }
         isConfigured = !self.server.isEmpty && !self.token.isEmpty
+    }
+
+    func logout() {
+        Keychain.delete("server")
+        Keychain.delete("token")
+        LocalCache.clearAll()
+        server = ""
+        token = ""
+        isConfigured = false
     }
 }
 
