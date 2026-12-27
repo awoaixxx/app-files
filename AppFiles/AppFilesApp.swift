@@ -43,8 +43,32 @@ final class AppState: ObservableObject {
     }
 }
 
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        // Reconnect to any in-flight background URLSession tasks immediately on launch.
+        _ = BackgroundUploader.shared
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        if identifier == BackgroundUploader.sessionIdentifier {
+            BackgroundUploader.shared.setBackgroundCompletionHandler(completionHandler)
+        } else {
+            completionHandler()
+        }
+    }
+}
+
 @main
 struct AppFilesApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var state = AppState()
 
     var body: some Scene {

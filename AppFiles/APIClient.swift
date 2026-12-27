@@ -80,6 +80,10 @@ final class APIClient {
     }
 
     private func check(response: URLResponse, data: Data) throws {
+        try Self.validate(response: response, data: data)
+    }
+
+    static func validate(response: URLResponse, data: Data) throws {
         guard let http = response as? HTTPURLResponse else { return }
         guard (200...299).contains(http.statusCode) else {
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -176,10 +180,15 @@ final class APIClient {
         try await request("/api/v1/stats")
     }
 
-    // MARK: - Upload (presigned or worker, with progress, file-URL based)
+    // MARK: - Upload preparation & completion (executed by BackgroundUploader)
 
-    func upload(fileURL: URL, filename: String, remark: String,
-                progress: @escaping (Double) -> Void) async throws {
+    struct PreparedUpload {
+        var fileID: String
+        var mode: String
+        var request: URLRequest
+    }
+
+    func prepareUpload(fileURL: URL, filename: String, remark: String) async throws -> PreparedUpload {
         let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
         let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
         let ext = (filename as NSString).pathExtension
@@ -201,12 +210,13 @@ final class APIClient {
 
         // Clear oversize message instead of a generic failure. The backend
         // also rejects at upload-init; this covers older backends too.
-        let maxBytes = initResp.maxUploadBytes > 0 ? initResp.maxUploadBytes : 100_000_000
+        let isPresigned = initResp.mode == "presigned" || initResp.presignedEnabled
+        let maxBytes = initResp.maxUploadBytes > 0 ? initResp.maxUploadBytes : (isPresigned ? Int64.max : 100_000_000)
         if size > maxBytes {
             if !initResp.fileID.isEmpty {
                 try? await deleteFile(id: initResp.fileID)  // drop pending record
             }
-            if initResp.mode == "presigned" || initResp.presignedEnabled {
+            if isPresigned {
                 throw APIError(message: "「\(filename)」\(Fmt.size(size)) 超过预签名直传单文件上限 \(Fmt.size(maxBytes))")
             }
             throw APIError(message: "「\(filename)」\(Fmt.size(size)) 超过当前上传上限 \(Fmt.size(maxBytes))（Worker 中转模式）。预签名直传未启用：需在 Cloudflare 面板创建 R2 API Token 并配置 Worker secret 后才能传大文件。")
@@ -229,121 +239,10 @@ final class APIClient {
         }
         // presigned: no Authorization header (would break the signature)
 
-        do {
-            let (data, response) = try await UploadTask.run(request: req, fileURL: fileURL, progress: progress)
-            try check(response: response, data: data)
-        } catch {
-            if !initResp.fileID.isEmpty {
-                try? await deleteFile(id: initResp.fileID)  // drop pending record
-            }
-            if error is CancellationError || (error as? URLError)?.code == .cancelled {
-                throw error
-            }
-            if let e = error as? APIError, e.message.contains("上传上限") { throw e }
-            throw APIError(message: "上传失败：\(errorText(error))")
-        }
-
-        if initResp.mode == "presigned" {
-            do {
-                _ = try await requestData("/api/v1/files/\(encodeSegment(initResp.fileID))/complete", method: "POST", body: [:])
-            } catch {
-                throw APIError(message: "文件已直传 R2，但完成确认失败：\(errorText(error))。请刷新文件列表确认，不要重复上传。")
-            }
-        }
-    }
-}
-
-// MARK: - Upload task with progress delegate
-
-private final class UploadTask: NSObject, URLSessionTaskDelegate, URLSessionDataDelegate {
-    private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
-    private var received = Data()
-    private let onProgress: (Double) -> Void
-    private var session: URLSession?
-    private var task: URLSessionUploadTask?
-    private var cancelRequested = false
-    private let lock = NSLock()
-
-    private init(progress: @escaping (Double) -> Void) {
-        onProgress = progress
+        return PreparedUpload(fileID: initResp.fileID, mode: initResp.mode, request: req)
     }
 
-    static func run(request: URLRequest, fileURL: URL,
-                    progress: @escaping (Double) -> Void) async throws -> (Data, URLResponse) {
-        let helper = UploadTask(progress: progress)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { cont in
-                helper.start(request: request, fileURL: fileURL, continuation: cont)
-            }
-        } onCancel: {
-            helper.cancel()
-        }
-    }
-
-    private func start(request: URLRequest, fileURL: URL,
-                       continuation: CheckedContinuation<(Data, URLResponse), Error>) {
-        lock.lock()
-        self.continuation = continuation
-        let alreadyCancelled = cancelRequested
-        lock.unlock()
-        if alreadyCancelled {
-            finish(.failure(CancellationError()))
-            return
-        }
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 3600
-        config.timeoutIntervalForResource = 7200
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        self.session = session
-        let task = session.uploadTask(with: request, fromFile: fileURL)
-        lock.lock()
-        self.task = task
-        let cancelled = cancelRequested
-        lock.unlock()
-        task.resume()
-        if cancelled { task.cancel() }
-    }
-
-    private func cancel() {
-        lock.lock()
-        cancelRequested = true
-        let task = self.task
-        lock.unlock()
-        task?.cancel()
-    }
-
-    private func finish(_ result: Result<(Data, URLResponse), Error>) {
-        lock.lock()
-        let cont = continuation
-        continuation = nil
-        lock.unlock()
-        guard let cont else { return }
-        switch result {
-        case .success(let value): cont.resume(returning: value)
-        case .failure(let error): cont.resume(throwing: error)
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    didSendBodyData bytesSent: Int64, totalBytesSent: Int64,
-                    totalBytesExpectedToSend: Int64) {
-        guard totalBytesExpectedToSend > 0 else { return }
-        let fraction = Double(totalBytesSent) / Double(totalBytesExpectedToSend)
-        DispatchQueue.main.async { self.onProgress(min(max(fraction, 0), 1)) }
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        received.append(data)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        session.finishTasksAndInvalidate()
-        if let error {
-            finish(.failure(error))
-        } else if let response = task.response {
-            finish(.success((received, response)))
-        } else {
-            finish(.failure(APIError(message: "上传无响应")))
-        }
+    func completeUpload(fileID: String) async throws {
+        _ = try await requestData("/api/v1/files/\(encodeSegment(fileID))/complete", method: "POST", body: [:])
     }
 }

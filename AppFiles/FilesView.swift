@@ -3,7 +3,7 @@ import SwiftUI
 struct FilesView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var uploader = UploadManager()
+    @ObservedObject private var uploader = UploadManager.shared
 
     @State private var files: [FileItem] = []
     @State private var stats: Stats?

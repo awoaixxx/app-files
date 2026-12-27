@@ -18,7 +18,7 @@ enum UploadStatus: Equatable {
 }
 
 struct UploadItem: Identifiable {
-    let id = UUID()
+    let id: UUID
     var filename: String
     var remark: String = ""
     var size: Int64
@@ -26,27 +26,132 @@ struct UploadItem: Identifiable {
     var progress: Double = 0
     var sourceURL: URL
     var tempURL: URL?
+
+    init(
+        id: UUID = UUID(),
+        filename: String,
+        remark: String = "",
+        size: Int64,
+        status: UploadStatus = .waiting,
+        progress: Double = 0,
+        sourceURL: URL,
+        tempURL: URL? = nil
+    ) {
+        self.id = id
+        self.filename = filename
+        self.remark = remark
+        self.size = size
+        self.status = status
+        self.progress = progress
+        self.sourceURL = sourceURL
+        self.tempURL = tempURL
+    }
 }
 
-/// Serial upload queue shown as a floating card. Picked files first go
-/// through the remark prompt, then into the queue; each item shows its own
-/// progress / failure reason and can be retried. When everything succeeds
-/// the card shows a done state for ~2 seconds and dismisses itself; if any
-/// item failed it stays until retried successfully or closed manually, so
-/// errors are never lost. The picker uses `asCopy: true`, so sources are
-/// sandbox copies we own: used directly as the upload file (no second
-/// copy), kept for retry after a failure, deleted once done / cancelled /
-/// cleared.
+/// Serial upload queue shown as a floating card, backed by `BackgroundUploader`
+/// (`URLSessionConfiguration.background`) so uploads continue even when the app
+/// is backgrounded, locked, or suspended. Picked files first go through the
+/// remark prompt, then are staged under Application Support (so iOS won't purge
+/// them from `tmp/` during background transfers). When everything succeeds the
+/// card shows a done state for ~2 seconds and dismisses itself; if any item
+/// failed it stays until retried successfully or closed manually.
 @MainActor
 final class UploadManager: ObservableObject {
+    static let shared = UploadManager()
+
     @Published var items: [UploadItem] = []
     var onFileUploaded: (() -> Void)?
 
-    private var processing = false
-    private var currentTask: Task<Void, Never>?
+    private var preparing = false
+    private var prepareTask: Task<Void, Never>?
     private var autoDismissTask: Task<Void, Never>?
     private var cancelRequested = false
     private var lastClient: APIClient?
+    private let bg = BackgroundUploader.shared
+
+    private init() {
+        bindBackgroundUploader()
+        restorePersistedTasks()
+    }
+
+    private func bindBackgroundUploader() {
+        bg.onProgress = { [weak self] itemID, fraction in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let uuid = UUID(uuidString: itemID),
+                      let cur = self.items.first(where: { $0.id == uuid }),
+                      cur.status == .uploading,
+                      abs(cur.progress - fraction) >= 0.005 || fraction >= 1 else { return }
+                self.update(id: uuid) { $0.progress = fraction }
+            }
+        }
+
+        bg.onAwaitingComplete = { [weak self] itemID, _ in
+            Task { @MainActor [weak self] in
+                guard let self, let uuid = UUID(uuidString: itemID) else { return }
+                self.update(id: uuid) { $0.progress = 1 }
+            }
+        }
+
+        bg.onCompleted = { [weak self] itemID, result in
+            Task { @MainActor [weak self] in
+                guard let self, let uuid = UUID(uuidString: itemID) else { return }
+                switch result {
+                case .success:
+                    self.update(id: uuid) {
+                        $0.status = .done
+                        $0.progress = 1
+                        $0.tempURL = nil
+                    }
+                    self.onFileUploaded?()
+                case .failure(let error):
+                    let cancelled = self.cancelRequested || error is CancellationError
+                        || (error as? URLError)?.code == .cancelled
+                    if cancelled {
+                        let tmp = self.items.first(where: { $0.id == uuid })?.tempURL
+                        self.update(id: uuid) { $0.status = .cancelled }
+                        self.discardTemp(id: uuid, tempURL: tmp)
+                    } else {
+                        // Keep the staged file so retry does not need the picker again.
+                        self.update(id: uuid) { $0.status = .failed(errorText(error)) }
+                    }
+                }
+                self.processNext()
+                self.scheduleAutoDismissIfNeeded()
+            }
+        }
+    }
+
+    private func restorePersistedTasks() {
+        let persisted = bg.allRecords()
+        guard !persisted.isEmpty else { return }
+
+        if lastClient == nil,
+           let server = Keychain.get("server"), !server.isEmpty,
+           let token = Keychain.get("token"), !token.isEmpty {
+            lastClient = APIClient(server: server, token: token)
+        }
+
+        for rec in persisted {
+            guard let uuid = UUID(uuidString: rec.itemID),
+                  !items.contains(where: { $0.id == uuid }) else { continue }
+            let fileURL = URL(fileURLWithPath: rec.tempFilePath)
+            let item = UploadItem(
+                id: uuid,
+                filename: rec.filename,
+                remark: rec.remark,
+                size: rec.size,
+                status: .uploading,
+                progress: rec.progress,
+                sourceURL: fileURL,
+                tempURL: FileManager.default.fileExists(atPath: fileURL.path) ? fileURL : nil
+            )
+            items.append(item)
+            if rec.state == "awaiting_complete" {
+                bg.performComplete(itemID: rec.itemID)
+            }
+        }
+    }
 
     var isActive: Bool { items.contains { $0.status.isActive } }
     var hasFinished: Bool { items.contains { !$0.status.isActive } }
@@ -83,6 +188,8 @@ final class UploadManager: ObservableObject {
         autoDismissTask?.cancel()
         autoDismissTask = nil
         lastClient = client
+        cancelRequested = false
+
         for entry in entries {
             let url = entry.url
             let scoped = url.startAccessingSecurityScopedResource()
@@ -98,10 +205,6 @@ final class UploadManager: ObservableObject {
             var item = UploadItem(filename: url.lastPathComponent,
                                   remark: entry.remark,
                                   size: size, sourceURL: url)
-            // asCopy copies live inside our sandbox: upload them in place
-            // instead of copying again. They are cleaned up when the item
-            // finishes, is cancelled, or is cleared; failure keeps them
-            // around so retry needs no re-pick.
             let isOwnedCopy = url.path.hasPrefix(NSHomeDirectory())
             if isOwnedCopy && exists && !isDir.boolValue {
                 item.tempURL = url
@@ -114,7 +217,7 @@ final class UploadManager: ObservableObject {
             }
             items.append(item)
         }
-        process()
+        processNext()
         scheduleAutoDismissIfNeeded()
     }
 
@@ -122,9 +225,19 @@ final class UploadManager: ObservableObject {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
         autoDismissTask?.cancel()
         autoDismissTask = nil
+        cancelRequested = false
+
+        // If the R2 PUT already finished and only `/complete` failed, retry completion only.
+        if let rec = bg.record(for: id.uuidString), rec.state == "awaiting_complete" {
+            items[idx].status = .uploading
+            items[idx].progress = 1
+            bg.performComplete(itemID: id.uuidString)
+            return
+        }
+
         items[idx].status = .waiting
         items[idx].progress = 0
-        process()
+        processNext()
     }
 
     func cancelAll() {
@@ -136,12 +249,22 @@ final class UploadManager: ObservableObject {
                 items[idx].tempURL = nil
             }
         }
-        currentTask?.cancel()
+        prepareTask?.cancel()
+        prepareTask = nil
+        bg.cancelAll()
+        for idx in items.indices where items[idx].status == .preparing || items[idx].status == .uploading {
+            let id = items[idx].id
+            let tmp = items[idx].tempURL
+            items[idx].status = .cancelled
+            discardTemp(id: id, tempURL: tmp)
+        }
+        preparing = false
+        cancelRequested = false
         scheduleAutoDismissIfNeeded()
     }
 
     /// Manual close of the floating card: drops finished items (including
-    /// failures the user has seen) and their sandbox copies.
+    /// failures the user has seen) and their staged copies.
     func dismissFinished() {
         autoDismissTask?.cancel()
         autoDismissTask = nil
@@ -150,6 +273,7 @@ final class UploadManager: ObservableObject {
 
     func clearFinished() {
         for item in items where !item.status.isActive {
+            bg.removeRecord(itemID: item.id.uuidString)
             if let tmp = item.tempURL { try? FileManager.default.removeItem(at: tmp) }
         }
         items.removeAll { !$0.status.isActive }
@@ -167,26 +291,112 @@ final class UploadManager: ObservableObject {
         }
     }
 
-    private func process() {
-        guard !processing, let client = lastClient else { return }
-        processing = true
-        cancelRequested = false
-        currentTask = Task { [weak self] in
+    private func processNext() {
+        guard !preparing, !cancelRequested else { return }
+        guard !items.contains(where: { $0.status == .uploading || $0.status == .preparing }) else { return }
+        guard let next = items.first(where: { $0.status == .waiting }) else { return }
+
+        let client: APIClient
+        if let lastClient {
+            client = lastClient
+        } else if let server = Keychain.get("server"), !server.isEmpty,
+                  let token = Keychain.get("token"), !token.isEmpty {
+            client = APIClient(server: server, token: token)
+            lastClient = client
+        } else {
+            update(id: next.id) { $0.status = .failed("未配置服务器地址或令牌") }
+            return
+        }
+
+        preparing = true
+        let id = next.id
+        update(id: id) { $0.status = .preparing; $0.progress = 0 }
+
+        prepareTask = Task { [weak self] in
             guard let self else { return }
-            while !self.cancelRequested,
-                  let next = self.items.first(where: { $0.status == .waiting }) {
-                await self.uploadOne(id: next.id, client: client)
+            defer {
+                self.preparing = false
+                self.prepareTask = nil
             }
-            self.processing = false
-            self.cancelRequested = false
-            self.currentTask = nil
-            self.scheduleAutoDismissIfNeeded()
+
+            guard let item = self.items.first(where: { $0.id == id }) else { return }
+
+            // Stage inside Application Support so iOS will not purge the file
+            // from `tmp/` while the background URLSession reads it.
+            let stagedURL: URL
+            do {
+                let source = item.tempURL ?? item.sourceURL
+                let filename = item.filename
+                stagedURL = try await Task.detached(priority: .userInitiated) {
+                    try BackgroundUploader.shared.stageFileIfNeeded(from: source, filename: filename)
+                }.value
+                self.update(id: id) { $0.tempURL = stagedURL }
+            } catch {
+                if self.cancelRequested || error is CancellationError {
+                    self.update(id: id) { $0.status = .cancelled }
+                    self.discardTemp(id: id, tempURL: item.tempURL)
+                } else {
+                    self.update(id: id) { $0.status = .failed("读取文件失败：\(errorText(error))") }
+                }
+                self.processNext()
+                self.scheduleAutoDismissIfNeeded()
+                return
+            }
+
+            if self.cancelRequested || Task.isCancelled {
+                self.update(id: id) { $0.status = .cancelled }
+                self.discardTemp(id: id, tempURL: stagedURL)
+                self.scheduleAutoDismissIfNeeded()
+                return
+            }
+
+            do {
+                let prepared = try await client.prepareUpload(
+                    fileURL: stagedURL,
+                    filename: item.filename,
+                    remark: item.remark
+                )
+                if self.cancelRequested || Task.isCancelled {
+                    if !prepared.fileID.isEmpty {
+                        try? await client.deleteFile(id: prepared.fileID)
+                    }
+                    self.update(id: id) { $0.status = .cancelled }
+                    self.discardTemp(id: id, tempURL: stagedURL)
+                    self.scheduleAutoDismissIfNeeded()
+                    return
+                }
+                self.update(id: id) { $0.status = .uploading; $0.progress = 0 }
+                self.bg.startUpload(
+                    itemID: id.uuidString,
+                    fileID: prepared.fileID,
+                    mode: prepared.mode,
+                    filename: item.filename,
+                    remark: item.remark,
+                    size: item.size,
+                    fileURL: stagedURL,
+                    request: prepared.request,
+                    serverBaseURL: client.baseURL
+                )
+            } catch {
+                let cancelled = self.cancelRequested || error is CancellationError
+                    || (error as? URLError)?.code == .cancelled
+                if cancelled {
+                    self.update(id: id) { $0.status = .cancelled }
+                    self.discardTemp(id: id, tempURL: stagedURL)
+                } else {
+                    // Keep the staged file so retry does not need the picker again.
+                    self.update(id: id) { $0.status = .failed(errorText(error)) }
+                }
+                self.processNext()
+                self.scheduleAutoDismissIfNeeded()
+            }
         }
     }
 
-    /// Remove the sandbox copy for a finished/cancelled item. Failed items
+    /// Remove the staged copy for a finished/cancelled item. Failed items
     /// keep theirs so retry works without re-picking.
     private func discardTemp(id: UUID, tempURL: URL?) {
+        bg.removeRecord(itemID: id.uuidString)
         if let tmp = tempURL { try? FileManager.default.removeItem(at: tmp) }
         update(id: id) { $0.tempURL = nil }
     }
@@ -194,72 +404,5 @@ final class UploadManager: ObservableObject {
     private func update(id: UUID, _ mutate: (inout UploadItem) -> Void) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
         mutate(&items[idx])
-    }
-
-    private func uploadOne(id: UUID, client: APIClient) async {
-        guard let item = items.first(where: { $0.id == id }) else { return }
-        update(id: id) { $0.status = .preparing; $0.progress = 0 }
-
-        // Copy out of the security scope first (streaming upload then reads a
-        // plain temp file). Reuse the temp copy on retry.
-        var tempURL = item.tempURL
-        if tempURL == nil || !FileManager.default.fileExists(atPath: tempURL!.path) {
-            let source = item.sourceURL
-            let tmp = FileManager.default.temporaryDirectory
-                .appendingPathComponent("upload-\(UUID().uuidString)-\(item.filename)")
-            do {
-                try await Task.detached(priority: .userInitiated) {
-                    let scoped = source.startAccessingSecurityScopedResource()
-                    defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-                    try FileManager.default.copyItem(at: source, to: tmp)
-                }.value
-                tempURL = tmp
-                update(id: id) { $0.tempURL = tmp }
-            } catch {
-                if cancelRequested || error is CancellationError {
-                    update(id: id) { $0.status = .cancelled }
-                    discardTemp(id: id, tempURL: tempURL)
-                } else {
-                    update(id: id) { $0.status = .failed("读取文件失败：\(errorText(error))") }
-                }
-                return
-            }
-        }
-        guard let fileURL = tempURL else {
-            update(id: id) { $0.status = .failed("读取文件失败：临时文件不存在") }
-            return
-        }
-        if cancelRequested {
-            update(id: id) { $0.status = .cancelled }
-            discardTemp(id: id, tempURL: tempURL)
-            return
-        }
-
-        update(id: id) { $0.status = .uploading; $0.progress = 0 }
-        do {
-            try await client.upload(fileURL: fileURL, filename: item.filename, remark: item.remark) { [weak self] fraction in
-                Task { @MainActor [weak self] in
-                    guard let self,
-                          let cur = self.items.first(where: { $0.id == id }),
-                          cur.status == .uploading,
-                          abs(cur.progress - fraction) >= 0.005 || fraction >= 1 else { return }
-                    self.update(id: id) { $0.progress = fraction }
-                }
-            }
-            update(id: id) { $0.status = .done; $0.progress = 1 }
-            if let tmp = tempURL { try? FileManager.default.removeItem(at: tmp) }
-            update(id: id) { $0.tempURL = nil }
-            onFileUploaded?()
-        } catch {
-            let cancelled = cancelRequested || error is CancellationError
-                || (error as? URLError)?.code == .cancelled
-            if cancelled {
-                update(id: id) { $0.status = .cancelled }
-                discardTemp(id: id, tempURL: tempURL)
-            } else {
-                // Keep the temp copy so retry does not need the picker again.
-                update(id: id) { $0.status = .failed(errorText(error)) }
-            }
-        }
     }
 }
